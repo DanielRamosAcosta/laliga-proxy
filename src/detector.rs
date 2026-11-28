@@ -1,11 +1,12 @@
 //! The detector decides whether LaLiga is currently blocking traffic.
 //!
 //! hayahora.futbol does not know whether football is on — it monitors a set of
-//! Cloudflare IPs per ISP and records when they become unreachable. A block
-//! (i.e. "there is football") manifests as a large fraction of those IPs going
-//! `down`. We poll that signal, apply a threshold, and debounce the result with
-//! asymmetric hysteresis so we switch to the VPN quickly but switch back
-//! conservatively.
+//! Cloudflare IPs per ISP and records when they become blocked. A block
+//! (i.e. "there is football") manifests as a large fraction of the relevant IPs
+//! being blocked. We poll that signal, keep only the entries selected by the
+//! configured [`Filter`] (ISP and/or IP ranges), apply a threshold, and debounce
+//! the result with asymmetric hysteresis so we switch to the VPN quickly but
+//! switch back conservatively.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::config::{Config, FailMode, HayahoraConfig, Mode};
+use crate::filter::Filter;
 use crate::state::{PollInfo, SharedState};
 
 #[derive(Debug, Deserialize)]
@@ -25,34 +27,55 @@ pub struct HayahoraData {
 
 #[derive(Debug, Deserialize)]
 pub struct IpEntry {
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub isp: Option<String>,
     #[serde(rename = "stateChanges", default)]
     pub state_changes: Vec<StateChange>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct StateChange {
-    /// `true` = IP reachable, `false` = blocked/unreachable.
+    /// `true` = IP blocked, `false` = reachable again.
     pub state: bool,
 }
 
-/// Fraction of monitored IPs whose latest known state is "down" (blocked).
-/// IPs with no recorded state are ignored.
-pub fn blocked_ratio(data: &HayahoraData) -> f64 {
-    let mut total = 0u64;
-    let mut blocked = 0u64;
-    for entry in &data.data {
-        if let Some(last) = entry.state_changes.last() {
-            total += 1;
-            if !last.state {
-                blocked += 1;
-            }
+/// Blocked vs. total entries among those selected by the filter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tally {
+    pub blocked: u64,
+    pub total: u64,
+}
+
+impl Tally {
+    pub fn ratio(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.blocked as f64 / self.total as f64
         }
     }
-    if total == 0 {
-        0.0
-    } else {
-        blocked as f64 / total as f64
+}
+
+/// Counts the filtered IPs and how many are currently blocked (latest state
+/// change is `true`). IPs that were never blocked have no state changes and
+/// count as reachable.
+pub fn tally(data: &HayahoraData, filter: &Filter) -> Tally {
+    let mut tally = Tally {
+        blocked: 0,
+        total: 0,
+    };
+    for entry in &data.data {
+        if !filter.matches(entry.ip.as_deref(), entry.isp.as_deref()) {
+            continue;
+        }
+        tally.total += 1;
+        if entry.state_changes.last().is_some_and(|last| last.state) {
+            tally.blocked += 1;
+        }
     }
+    tally
 }
 
 /// Asymmetric debounce: requires `block_confirm` consecutive positive readings
@@ -152,6 +175,8 @@ async fn run_hayahora(hc: HayahoraConfig, fail_mode: FailMode, state: Arc<Shared
         event = "detector_start",
         url = %hc.url,
         threshold = hc.threshold,
+        isps = ?hc.filter.isps,
+        networks = hc.filter.networks.len(),
         interval_secs = hc.interval.as_secs(),
         block_confirm = hc.block_confirm,
         unblock_confirm = hc.unblock_confirm,
@@ -162,10 +187,19 @@ async fn run_hayahora(hc: HayahoraConfig, fail_mode: FailMode, state: Arc<Shared
         ticker.tick().await;
         match poll_once(&client, &hc.url).await {
             Ok(data) => {
-                let ratio = blocked_ratio(&data);
-                let reading = ratio >= hc.threshold;
+                let tally = tally(&data, &hc.filter);
+                if tally.total == 0 {
+                    tracing::warn!(
+                        event = "filter_empty",
+                        "no hayahora entries match the configured ISP/IP filter"
+                    );
+                }
+                let ratio = tally.ratio();
+                let reading = tally.total > 0 && ratio >= hc.threshold;
                 tracing::debug!(
                     event = "poll_ok",
+                    blocked = tally.blocked,
+                    total = tally.total,
                     blocked_ratio = ratio,
                     reading_blocked = reading,
                     "hayahora poll"
@@ -247,49 +281,84 @@ async fn poll_once(client: &reqwest::Client, url: &str) -> anyhow::Result<Hayaho
 mod tests {
     use super::*;
 
-    fn data(states: &[&[bool]]) -> HayahoraData {
+    fn entry(ip: &str, isp: &str, changes: &[bool]) -> IpEntry {
+        IpEntry {
+            ip: Some(ip.to_string()),
+            isp: Some(isp.to_string()),
+            state_changes: changes.iter().map(|s| StateChange { state: *s }).collect(),
+        }
+    }
+
+    fn data(entries: Vec<IpEntry>) -> HayahoraData {
         HayahoraData {
             last_update: None,
-            data: states
-                .iter()
-                .map(|changes| IpEntry {
-                    state_changes: changes.iter().map(|s| StateChange { state: *s }).collect(),
-                })
-                .collect(),
+            data: entries,
         }
     }
 
     #[test]
-    fn ratio_uses_latest_state_per_ip() {
-        // ip1 ends down, ip2 ends up, ip3 ends down
-        let d = data(&[&[true, false], &[false, true], &[true, true, false]]);
-        assert!((blocked_ratio(&d) - (2.0 / 3.0)).abs() < 1e-9);
+    fn latest_true_means_blocked() {
+        // blocked then cleared, cleared then blocked again, never blocked
+        let d = data(vec![
+            entry("1.1.1.1", "DIGI", &[true, false]),
+            entry("1.1.1.2", "DIGI", &[false, true]),
+            entry("1.1.1.3", "DIGI", &[]),
+        ]);
+        let t = tally(&d, &Filter::default());
+        assert_eq!(
+            t,
+            Tally {
+                blocked: 1,
+                total: 3
+            }
+        );
     }
 
     #[test]
-    fn ratio_ignores_ips_without_changes() {
-        let d = data(&[&[], &[false], &[]]);
-        assert!((blocked_ratio(&d) - 1.0).abs() < 1e-9);
+    fn filter_restricts_the_population() {
+        let d = data(vec![
+            entry("188.114.96.5", "Vodafone", &[true]),
+            entry("188.114.97.5", "Vodafone", &[true, false]),
+            entry("188.114.96.5", "DIGI", &[true]),
+            entry("104.16.93.114", "Vodafone", &[true]),
+        ]);
+        let f = Filter::parse("Vodafone", "188.114.96.0/23").unwrap();
+        assert_eq!(
+            tally(&d, &f),
+            Tally {
+                blocked: 1,
+                total: 2
+            }
+        );
+        assert!((tally(&d, &f).ratio() - 0.5).abs() < 1e-9);
     }
 
     #[test]
-    fn ratio_empty_is_zero() {
-        let d = data(&[]);
-        assert_eq!(blocked_ratio(&d), 0.0);
+    fn empty_population_ratio_is_zero() {
+        let t = tally(&data(vec![]), &Filter::default());
+        assert_eq!(t.ratio(), 0.0);
     }
 
     #[test]
     fn parses_real_shape() {
         let json = r#"{
-            "lastUpdate": "2026-11-03 19:28:05Z",
+            "lastUpdate": "2026-11-28 20:00:05Z",
             "data": [
-                {"ip":"104.16.93.114","isp":"DIGI","description":"Cloudflare",
-                 "stateChanges":[{"timestamp":"t","state":true},{"timestamp":"t2","state":false}]}
+                {"ip":"188.114.96.5","isp":"Vodafone","description":"Cloudflare",
+                 "stateChanges":[{"timestamp":"2026-11-28 17:13:57Z","state":true}]},
+                {"ip":"188.114.97.5","isp":"Vodafone","description":"Cloudflare",
+                 "stateChanges":[{"timestamp":"t1","state":true},{"timestamp":"t2","state":false}]}
             ]
         }"#;
         let parsed: HayahoraData = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.last_update.as_deref(), Some("2026-11-03 19:28:05Z"));
-        assert_eq!(blocked_ratio(&parsed), 1.0);
+        assert_eq!(parsed.last_update.as_deref(), Some("2026-11-28 20:00:05Z"));
+        assert_eq!(
+            tally(&parsed, &Filter::default()),
+            Tally {
+                blocked: 1,
+                total: 2
+            }
+        );
     }
 
     #[test]

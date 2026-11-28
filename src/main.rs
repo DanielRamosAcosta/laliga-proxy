@@ -1,5 +1,6 @@
 mod config;
 mod detector;
+mod filter;
 mod health;
 mod proxy;
 mod state;

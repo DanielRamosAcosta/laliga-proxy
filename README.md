@@ -30,12 +30,20 @@ a community project that monitors the blocked Cloudflare IPs in real time.
 ## How detection works
 
 hayahora.futbol doesn't know whether a match is on — it continuously probes a set
-of Cloudflare IPs per ISP and records when they go down. A block manifests as a
-large fraction of those IPs becoming unreachable.
+of Cloudflare IPs per ISP and records when they get blocked (`state: true`) and
+unblocked (`state: false`). A block manifests as a large fraction of those IPs
+being blocked.
 
-`laliga-proxy` polls `https://hayahora.futbol/estado/data.json`, computes the
-fraction of monitored IPs whose latest state is *down*, and compares it to a
-threshold. To avoid flapping, the decision is debounced with **asymmetric
+`laliga-proxy` polls `https://hayahora.futbol/estado/data.json`, keeps only the
+entries selected by the ISP / IP filters, computes the fraction of them whose
+latest state is *blocked*, and compares it to a threshold.
+
+Filtering matters: hayahora monitors thousands of IPs for every ISP, and during a
+match only a small share of them (~10 %) gets blocked. Restrict the population to
+the ISP you egress through and the ranges hosting the services you proxy, e.g.
+`LALIGA_PROXY_HAYAHORA_ISPS=Vodafone` and
+`LALIGA_PROXY_HAYAHORA_NETWORKS=188.114.96.0/23`. If no entry matches the filter,
+the reading is always *clear* and a `filter_empty` warning is logged. To avoid flapping, the decision is debounced with **asymmetric
 hysteresis**:
 
 * switch **to the VPN quickly** (default: a single positive reading) — being late
@@ -84,8 +92,10 @@ Everything is configured through environment variables:
 | `LALIGA_PROXY_UPSTREAM` | `gluetun.system.svc.cluster.local:8888` | Upstream HTTP proxy used while a block is active. |
 | `LALIGA_PROXY_DETECTOR` | `hayahora-json` | `hayahora-json`, `static-direct` or `static-blocked`. |
 | `LALIGA_PROXY_HAYAHORA_URL` | `https://hayahora.futbol/estado/data.json` | Signal source for the `hayahora-json` detector. |
+| `LALIGA_PROXY_HAYAHORA_ISPS` | _(empty = all)_ | Comma-separated ISP names to consider (case-insensitive), e.g. `Vodafone`. |
+| `LALIGA_PROXY_HAYAHORA_NETWORKS` | _(empty = all)_ | Comma-separated IPs or CIDRs (IPv4/IPv6) to consider, e.g. `188.114.96.0/23`. |
 | `LALIGA_PROXY_POLL_INTERVAL` | `30` | Seconds between polls. |
-| `LALIGA_PROXY_BLOCK_THRESHOLD` | `0.5` | Fraction of IPs down (`0.0`–`1.0`) to consider a block active. |
+| `LALIGA_PROXY_BLOCK_THRESHOLD` | `0.5` | Fraction of the filtered IPs blocked (`0.0`–`1.0`) to consider a block active. |
 | `LALIGA_PROXY_BLOCK_CONFIRM` | `1` | Consecutive positive readings required to switch to the VPN. |
 | `LALIGA_PROXY_UNBLOCK_CONFIRM` | `3` | Consecutive clear readings required to switch back to direct. |
 | `LALIGA_PROXY_FAIL_MODE` | `keep` | What to assume if the signal is unreachable: `keep`, `direct` or `blocked`. |

@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::filter::Filter;
+
 /// Fully resolved configuration for a running instance.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -38,7 +40,9 @@ pub enum Mode {
 #[derive(Clone, Debug)]
 pub struct HayahoraConfig {
     pub url: String,
-    /// Fraction of monitored IPs that must be "down" to consider a block active.
+    /// Which hayahora entries (ISP / IP ranges) count towards the ratio.
+    pub filter: Filter,
+    /// Fraction of the filtered IPs that must be blocked to consider a block active.
     pub threshold: f64,
     /// Interval between polls.
     pub interval: Duration,
@@ -84,6 +88,11 @@ impl Config {
                     "LALIGA_PROXY_HAYAHORA_URL",
                     "https://hayahora.futbol/estado/data.json",
                 );
+                let filter = Filter::parse(
+                    &var("LALIGA_PROXY_HAYAHORA_ISPS", ""),
+                    &var("LALIGA_PROXY_HAYAHORA_NETWORKS", ""),
+                )
+                .context("invalid LALIGA_PROXY_HAYAHORA_NETWORKS")?;
                 let threshold: f64 = var("LALIGA_PROXY_BLOCK_THRESHOLD", "0.5")
                     .parse()
                     .context("LALIGA_PROXY_BLOCK_THRESHOLD must be a number")?;
@@ -101,6 +110,7 @@ impl Config {
                     .context("LALIGA_PROXY_UNBLOCK_CONFIRM must be an integer")?;
                 Mode::HayahoraJson(HayahoraConfig {
                     url,
+                    filter,
                     threshold,
                     interval: Duration::from_secs(interval_secs.max(1)),
                     block_confirm: block_confirm.max(1),
