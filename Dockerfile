@@ -1,11 +1,18 @@
 # Build a fully static musl binary, then ship it on a tiny Alpine base.
-# Works for both linux/amd64 and linux/arm64 under `docker buildx`.
-FROM rust:1-alpine AS builder
+# cargo-chef compiles the dependencies in their own layer, so the CI layer cache
+# only rebuilds the crate itself when just the source code changes.
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100-alpine AS chef
 RUN apk add --no-cache musl-dev
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-COPY tests ./tests
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json --bin laliga-proxy
+COPY . .
 RUN cargo build --release --locked --bin laliga-proxy
 
 FROM alpine:3.21
