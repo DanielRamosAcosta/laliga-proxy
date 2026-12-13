@@ -7,6 +7,10 @@
 //! destination is considered affected, which is the historical behaviour:
 //! "block active → everything via upstream".
 //!
+//! Independently of hayahora, an address whose circuit is open (a recent direct
+//! dial to it failed, see [`crate::breaker`]) also sends the destination via the
+//! upstream, reported as `blocked`.
+//!
 //! "At least one address" is deliberate: a direct dial walks the address list in
 //! resolver order, so if *any* of them sits in a blocked range the connection may
 //! land on it. Sending the whole host through the upstream is the safe choice.
@@ -19,7 +23,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::config::Config;
 use crate::filter::Network;
+use crate::state::SharedState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,22 +37,37 @@ pub enum Route {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
     pub route: Route,
-    /// A block is active and this destination is affected by it.
+    /// A block is active and this destination is affected by it, or one of its
+    /// addresses has an open circuit.
     pub blocked: bool,
+    /// Addresses (from `addrs`) whose circuit is open.
+    pub open_circuits: Vec<IpAddr>,
     /// The configured network that contains one of the addresses (the first
     /// address, in resolver order, that matches any network). Reported even
     /// when no block is active, since it is a static property of the host.
     pub matched_network: Option<Network>,
 }
 
-/// The routing decision for a destination resolved to `addrs`.
-pub fn decide(addrs: &[IpAddr], networks: &[Network], block_active: bool) -> Decision {
+/// The routing decision for a destination resolved to `addrs`, given the
+/// configured networks, the hayahora block state and the addresses whose
+/// circuit is open.
+pub fn decide(
+    addrs: &[IpAddr],
+    networks: &[Network],
+    block_active: bool,
+    open_circuits: &[IpAddr],
+) -> Decision {
     let matched_network = addrs
         .iter()
         .find_map(|ip| networks.iter().find(|net| net.contains(*ip)))
         .cloned();
     let affected = networks.is_empty() || matched_network.is_some();
-    let blocked = block_active && affected;
+    let open_circuits: Vec<IpAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|ip| open_circuits.contains(ip))
+        .collect();
+    let blocked = (block_active && affected) || !open_circuits.is_empty();
     Decision {
         route: if blocked {
             Route::Upstream
@@ -54,8 +75,15 @@ pub fn decide(addrs: &[IpAddr], networks: &[Network], block_active: bool) -> Dec
             Route::Direct
         },
         blocked,
+        open_circuits,
         matched_network,
     }
+}
+
+/// [`decide`] with the live inputs: what both the proxy and `/v1/route` call.
+pub fn decide_now(addrs: &[IpAddr], cfg: &Config, state: &SharedState) -> Decision {
+    let open = state.breaker().open_among(addrs, std::time::Instant::now());
+    decide(addrs, cfg.networks(), state.is_blocked(), &open)
 }
 
 pub type ResolveFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>>;
@@ -188,6 +216,7 @@ pub mod tests {
             &ips(&["188.114.96.5", "188.114.97.5"]),
             &nets(&["188.114.96.0/23"]),
             true,
+            &[],
         );
         assert_eq!(d.route, Route::Upstream);
         assert!(d.blocked);
@@ -199,7 +228,12 @@ pub mod tests {
 
     #[test]
     fn blocked_network_without_block_goes_direct() {
-        let d = decide(&ips(&["188.114.96.5"]), &nets(&["188.114.96.0/23"]), false);
+        let d = decide(
+            &ips(&["188.114.96.5"]),
+            &nets(&["188.114.96.0/23"]),
+            false,
+            &[],
+        );
         assert_eq!(d.route, Route::Direct);
         assert!(!d.blocked);
         // Still reported: it's a fact about the host, not about the block.
@@ -215,6 +249,7 @@ pub mod tests {
             &ips(&["104.21.5.5", "172.67.1.1"]),
             &nets(&["188.114.96.0/23"]),
             true,
+            &[],
         );
         assert_eq!(d.route, Route::Direct);
         assert!(!d.blocked);
@@ -227,6 +262,7 @@ pub mod tests {
             &ips(&["104.21.5.5", "188.114.97.5"]),
             &nets(&["10.0.0.0/8", "188.114.96.0/23"]),
             true,
+            &[],
         );
         assert_eq!(d.route, Route::Upstream);
         assert_eq!(
@@ -237,11 +273,36 @@ pub mod tests {
 
     #[test]
     fn no_networks_means_everything_is_affected() {
-        let d = decide(&ips(&["8.8.8.8"]), &[], true);
+        let d = decide(&ips(&["8.8.8.8"]), &[], true, &[]);
         assert_eq!(d.route, Route::Upstream);
         assert!(d.blocked);
         assert_eq!(d.matched_network, None);
-        assert_eq!(decide(&ips(&["8.8.8.8"]), &[], false).route, Route::Direct);
+        assert_eq!(
+            decide(&ips(&["8.8.8.8"]), &[], false, &[]).route,
+            Route::Direct
+        );
+    }
+
+    #[test]
+    fn open_circuit_forces_upstream_without_a_block() {
+        let d = decide(
+            &ips(&["104.21.5.5", "172.67.1.1"]),
+            &nets(&["188.114.96.0/23"]),
+            false,
+            &ips(&["172.67.1.1", "9.9.9.9"]),
+        );
+        assert_eq!(d.route, Route::Upstream);
+        assert!(d.blocked);
+        assert_eq!(d.matched_network, None);
+        // Only addresses of this destination are reported.
+        assert_eq!(d.open_circuits, ips(&["172.67.1.1"]));
+    }
+
+    #[test]
+    fn open_circuit_of_another_host_is_ignored() {
+        let d = decide(&ips(&["104.21.5.5"]), &[], false, &ips(&["9.9.9.9"]));
+        assert_eq!(d.route, Route::Direct);
+        assert!(!d.blocked);
     }
 
     #[test]

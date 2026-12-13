@@ -26,6 +26,9 @@ pub struct Config {
     /// Max time to resolve + connect a direct destination before falling back
     /// to the upstream proxy.
     pub direct_connect_timeout: Duration,
+    /// How long an IP that failed a direct dial is sent via the upstream
+    /// (circuit breaker). Zero disables it.
+    pub fallback_ttl: Duration,
 }
 
 /// Strategy used to decide whether traffic should be routed via the upstream.
@@ -142,6 +145,10 @@ impl Config {
             .parse()
             .context("LALIGA_PROXY_DIRECT_CONNECT_TIMEOUT must be an integer (seconds)")?;
 
+        let fallback_ttl_secs: u64 = var("LALIGA_PROXY_FALLBACK_TTL", "300")
+            .parse()
+            .context("LALIGA_PROXY_FALLBACK_TTL must be an integer (seconds)")?;
+
         Ok(Config {
             listen,
             health_listen,
@@ -150,6 +157,7 @@ impl Config {
             fail_mode,
             log_format,
             direct_connect_timeout: Duration::from_secs(direct_timeout_secs.max(1)),
+            fallback_ttl: Duration::from_secs(fallback_ttl_secs),
         })
     }
 
@@ -199,6 +207,7 @@ impl Config {
             fail_mode: FailMode::Keep,
             log_format: LogFormat::Pretty,
             direct_connect_timeout: Duration::from_secs(2),
+            fallback_ttl: Duration::from_secs(300),
         }
     }
 }

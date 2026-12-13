@@ -70,6 +70,15 @@ This covers blocked ranges you didn't list and blocks that start before the
 detector notices them. It can't help once the connection is established: a reset
 during the TLS handshake (SNI-based filtering) reaches the client as is.
 
+**Circuit breaker:** paying that timeout on every new connection would be
+wasteful, so the IPs that failed are remembered for `LALIGA_PROXY_FALLBACK_TTL`
+(5 minutes by default). While an IP's circuit is open, any destination resolving
+to it goes straight to the upstream — keyed by IP, since on Cloudflare many hosts
+share addresses. When the TTL expires the next connection tries direct again: a
+failure re-opens the circuit for another TTL, a success forgets the IP. Only a
+dial where *every* address failed opens circuits, so an unreachable IPv6 followed
+by a working IPv4 opens nothing. DNS failures and TLS resets are not remembered.
+
 A connection keeps whichever route it was assigned when it was accepted. Apps
 like the *arr suite open many short-lived connections, so a state change is
 picked up almost immediately.
@@ -118,6 +127,7 @@ Everything is configured through environment variables:
 | `LALIGA_PROXY_BLOCK_CONFIRM` | `1` | Consecutive positive readings required to switch to the VPN. |
 | `LALIGA_PROXY_UNBLOCK_CONFIRM` | `3` | Consecutive clear readings required to switch back to direct. |
 | `LALIGA_PROXY_DIRECT_CONNECT_TIMEOUT` | `5` | Seconds allowed to resolve, and then to connect to, a direct destination before falling back to the upstream. |
+| `LALIGA_PROXY_FALLBACK_TTL` | `300` | Seconds an IP that failed a direct dial is routed via the upstream (circuit breaker). `0` disables it. |
 | `LALIGA_PROXY_FAIL_MODE` | `keep` | What to assume if the signal is unreachable: `keep`, `direct` or `blocked`. |
 | `LALIGA_PROXY_LOG_FORMAT` | `json` | `json` (structured, for Loki/ELK) or `pretty` (human readable). |
 | `LALIGA_PROXY_LOG_LEVEL` | `info` | Log filter, e.g. `info` or `laliga_proxy=debug`. Falls back to `RUST_LOG`. |
@@ -137,6 +147,7 @@ The health server (`:9090`) speaks plain HTTP:
   "direct_connections": 128,
   "upstream_connections": 0,
   "fallback_connections": 0,
+  "open_circuits": [],
   "poll": {
     "last_poll_ok": true,
     "last_blocked_ratio": 0.02,
@@ -148,6 +159,8 @@ The health server (`:9090`) speaks plain HTTP:
 
 `fallback_connections` counts the connections assigned `direct` that failed and
 were retried via the upstream (they are included in `upstream_connections`).
+`open_circuits` lists the IPs currently remembered by the circuit breaker, e.g.
+`[{"ip": "104.21.76.112", "expires_in_secs": 287}]`.
 
 * `GET /v1/route?host=<hostname>[&port=443]` → how the proxy would route a
   connection to that destination **right now**. Clients that can reach some hosts
@@ -180,8 +193,8 @@ Cache-Control: max-age=30
 | --- | --- |
 | `addresses` | What the proxy's own resolver returns for `host` (the same lookup used when routing). |
 | `route` | `direct` or `upstream`: the decision the proxy makes for a new connection, computed by the same function. A `direct` connection may still fall back to the upstream if it fails to connect. |
-| `blocked` | A block is active **and** at least one address is in a configured network (or no networks are configured). |
-| `matched_network` | The configured network containing one of the addresses, or `null`. Reported even without an active block. |
+| `blocked` | A block is active **and** at least one address is in a configured network (or no networks are configured), **or** one of the addresses has an open circuit (a recent direct dial failed), whatever hayahora says. |
+| `matched_network` | The configured network containing one of the addresses, or `null`. Reported even without an active block. `blocked: true` with `matched_network: null` means the block was observed by the circuit breaker, not reported. |
 | `updated_at` | ISO 8601 UTC timestamp of the hayahora data behind the decision, from the last **successful** poll. If later polls fail, the answer is still served with the current decision and this keeps the old timestamp, so clients can spot stale data. `null` in static modes or before the first poll. |
 
 The port is echoed back but doesn't affect the decision (networks match IPs
@@ -198,7 +211,7 @@ Errors are JSON `{"error": …, "detail": …}`:
 
 Logs are structured JSON by default, one event per line, with a stable `event`
 field for easy querying. Useful events: `startup`, `state_change`, `poll_ok`,
-`poll_error`, `route`, `fallback`, `upstream_connect_error`. Example (pretty-printed):
+`poll_error`, `route`, `fallback`, `circuit_open`, `circuit_closed`, `upstream_connect_error`. Example (pretty-printed):
 
 ```json
 {"timestamp":"...","level":"INFO","event":"state_change","blocked":true,"route":"upstream","blocked_ratio":0.78,"message":"¡hay futbol! routing via upstream (gluetun)"}

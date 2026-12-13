@@ -1,3 +1,4 @@
+mod breaker;
 mod config;
 mod detector;
 mod filter;
@@ -22,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
     init_tracing(&cfg);
 
     let cfg = Arc::new(cfg);
-    let state = Arc::new(SharedState::new());
+    let state = Arc::new(SharedState::with_fallback_ttl(cfg.fallback_ttl));
     let resolver: Arc<dyn Resolver> = Arc::new(SystemResolver);
 
     tracing::info!(
@@ -33,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
         upstream = %cfg.upstream,
         mode = cfg.mode_name(),
         route_networks = cfg.networks().len(),
+        fallback_ttl_secs = cfg.fallback_ttl.as_secs(),
         "laliga-proxy starting"
     );
 
