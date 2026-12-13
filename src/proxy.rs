@@ -1,15 +1,24 @@
 //! The forward proxy itself.
 //!
 //! Clients (the *arr apps) always point at this proxy. For each new connection
-//! we read the current routing decision once, at accept time:
+//! we read the request head (`CONNECT host:port` or an absolute-form request),
+//! and pick a route with [`route::decide`] — the same function behind
+//! `GET /v1/route`:
 //!
-//! * **blocked** → dial the upstream HTTP proxy (gluetun) and relay the raw
-//!   client stream verbatim. The client is already speaking the HTTP-proxy
-//!   protocol and gluetun understands it, so both `CONNECT` tunnels and
-//!   absolute-form requests just work with a transparent byte pipe.
+//! * **upstream** (block active and the destination resolves into one of the
+//!   configured networks — or no networks are configured) → dial the upstream
+//!   HTTP proxy (gluetun) and relay the client stream verbatim, starting with
+//!   the head we already read. gluetun speaks the HTTP-proxy protocol, so both
+//!   `CONNECT` tunnels and absolute-form requests just work.
 //! * **direct** → we act as the proxy ourselves: terminate `CONNECT` and dial
 //!   the target directly, or forward an absolute-form HTTP request as origin
 //!   form.
+//!
+//! **Fallback:** if a direct destination fails to resolve or to connect within
+//! `LALIGA_PROXY_DIRECT_CONNECT_TIMEOUT`, the connection is handed to the
+//! upstream instead. Nothing has been sent to the client yet at that point, so
+//! the retry is transparent. This covers blocked ranges outside the configured
+//! networks and blocks that start before the detector notices them.
 //!
 //! A connection keeps whatever route it was assigned at accept time for its
 //! whole lifetime; the *arr apps open many short-lived connections, so new
@@ -22,11 +31,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::Config;
+use crate::route::{self, Resolver, Route};
 use crate::state::SharedState;
 
 const MAX_HEAD: usize = 64 * 1024;
 
-pub async fn run(cfg: Arc<Config>, state: Arc<SharedState>) -> anyhow::Result<()> {
+pub async fn run(
+    cfg: Arc<Config>,
+    state: Arc<SharedState>,
+    resolver: Arc<dyn Resolver>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&cfg.listen).await?;
     tracing::info!(event = "listening", addr = %cfg.listen, "proxy accepting connections");
 
@@ -40,31 +54,153 @@ pub async fn run(cfg: Arc<Config>, state: Arc<SharedState>) -> anyhow::Result<()
         };
         let cfg = cfg.clone();
         let state = state.clone();
+        let resolver = resolver.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(client, peer, cfg, state).await {
+            if let Err(e) = handle(client, peer, &cfg, &state, resolver.as_ref()).await {
                 tracing::debug!(event = "conn_error", peer = %peer, error = %e, "connection closed with error");
             }
         });
     }
 }
 
-async fn handle(
-    mut client: TcpStream,
-    peer: SocketAddr,
-    cfg: Arc<Config>,
-    state: Arc<SharedState>,
-) -> std::io::Result<()> {
-    state.inc_total();
-    if state.is_blocked() {
-        route_upstream(&mut client, peer, &cfg, &state).await
-    } else {
-        route_direct(&mut client, peer, &state).await
+/// What the proxy will do with a destination, decided before dialing.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Plan {
+    Upstream,
+    Direct(Vec<SocketAddr>),
+    /// Resolution failed: hand it to the upstream, which resolves on its own.
+    DnsFailed(String),
+}
+
+/// The routing plan for `host:port` given the current state. Shared logic with
+/// `/v1/route` lives in [`route::decide`].
+pub(crate) async fn plan(
+    host: &str,
+    port: u16,
+    cfg: &Config,
+    state: &SharedState,
+    resolver: &dyn Resolver,
+) -> Plan {
+    let networks = cfg.networks();
+    let block_active = state.is_blocked();
+    if block_active && networks.is_empty() {
+        // decide() answers "upstream" for any address here; skip the lookup.
+        return Plan::Upstream;
+    }
+    match route::resolve(resolver, host, cfg.direct_connect_timeout).await {
+        Ok(addrs) => match route::decide(&addrs, networks, block_active).route {
+            Route::Upstream => Plan::Upstream,
+            Route::Direct => Plan::Direct(
+                addrs
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect(),
+            ),
+        },
+        Err(e) => Plan::DnsFailed(e.to_string()),
     }
 }
 
-/// Relay the raw proxy stream to the configured upstream HTTP proxy.
-async fn route_upstream(
+enum Kind {
+    Connect,
+    Absolute { path: String },
+}
+
+struct Request {
+    method: String,
+    kind: Kind,
+    host: String,
+    port: u16,
+    /// Offset of the first byte after the request line.
+    rest: usize,
+}
+
+fn parse_request(head: &[u8]) -> Option<Request> {
+    let line_end = head.windows(2).position(|w| w == b"\r\n")?;
+    let line = std::str::from_utf8(&head[..line_end]).ok()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let (kind, authority, default_port) = if method.eq_ignore_ascii_case("CONNECT") {
+        (Kind::Connect, target.to_string(), 443)
+    } else {
+        let (authority, path) = split_absolute_uri(target)?;
+        (Kind::Absolute { path }, authority, 80)
+    };
+    let (host, port) = route::split_host_port(&authority, default_port)?;
+    Some(Request {
+        method: method.to_string(),
+        kind,
+        host,
+        port,
+        rest: line_end + 2,
+    })
+}
+
+async fn handle(
+    mut client: TcpStream,
+    peer: SocketAddr,
+    cfg: &Config,
+    state: &SharedState,
+    resolver: &dyn Resolver,
+) -> std::io::Result<()> {
+    state.inc_total();
+    let head = read_head(&mut client).await?;
+    if head.is_empty() {
+        return Ok(());
+    }
+
+    let Some(req) = parse_request(&head) else {
+        if state.is_blocked() {
+            // Unknown request shape: let the upstream deal with it, as always.
+            return relay_upstream(&mut client, &head, peer, cfg, state).await;
+        }
+        state.inc_direct();
+        tracing::debug!(
+            event = "bad_request",
+            peer = %peer,
+            request_line = %String::from_utf8_lossy(head.split(|b| *b == b'\n').next().unwrap_or(&[])).trim_end(),
+            "unsupported proxy request"
+        );
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        return Ok(());
+    };
+
+    let reason = match plan(&req.host, req.port, cfg, state, resolver).await {
+        Plan::Upstream => return relay_upstream(&mut client, &head, peer, cfg, state).await,
+        Plan::Direct(addrs) => {
+            match tokio::time::timeout(cfg.direct_connect_timeout, TcpStream::connect(&addrs[..]))
+                .await
+            {
+                Ok(Ok(server)) => {
+                    return serve_direct(client, server, &req, &head, peer, state).await
+                }
+                Ok(Err(e)) => format!("connect: {e}"),
+                Err(_) => format!(
+                    "connect: timed out after {}s",
+                    cfg.direct_connect_timeout.as_secs()
+                ),
+            }
+        }
+        Plan::DnsFailed(e) => format!("dns: {e}"),
+    };
+
+    tracing::info!(
+        event = "fallback",
+        peer = %peer,
+        target = %format_args!("{}:{}", req.host, req.port),
+        reason = %reason,
+        "direct route failed, retrying via upstream"
+    );
+    state.inc_fallback();
+    relay_upstream(&mut client, &head, peer, cfg, state).await
+}
+
+/// Relay the client stream to the configured upstream HTTP proxy, replaying
+/// the bytes already read from the client first.
+async fn relay_upstream(
     client: &mut TcpStream,
+    already_read: &[u8],
     peer: SocketAddr,
     cfg: &Config,
     state: &SharedState,
@@ -90,77 +226,61 @@ async fn route_upstream(
         upstream = %cfg.upstream,
         "relaying raw proxy stream to upstream"
     );
+    upstream.write_all(already_read).await?;
     tokio::io::copy_bidirectional(client, &mut upstream).await?;
     Ok(())
 }
 
-/// Act as the proxy ourselves and connect to the target directly.
-async fn route_direct(
-    client: &mut TcpStream,
+/// Act as the proxy ourselves over an already established server connection.
+async fn serve_direct(
+    mut client: TcpStream,
+    mut server: TcpStream,
+    req: &Request,
+    head: &[u8],
     peer: SocketAddr,
     state: &SharedState,
 ) -> std::io::Result<()> {
     state.inc_direct();
-    let head = read_head(client).await?;
-    if head.is_empty() {
-        return Ok(());
+    let target = format!("{}:{}", req.host, req.port);
+    match &req.kind {
+        Kind::Connect => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?;
+            tracing::debug!(
+                event = "route",
+                route = "direct",
+                method = "CONNECT",
+                peer = %peer,
+                target = %target,
+                "tunnel established"
+            );
+            // Anything the client pipelined after the CONNECT head belongs to the tunnel.
+            let head_end = head
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .unwrap_or(head.len());
+            server.write_all(&head[head_end..]).await?;
+        }
+        Kind::Absolute { path } => {
+            // Rewrite the request line from absolute form to origin form.
+            let origin_line = format!("{} {} HTTP/1.1\r\n", req.method, path);
+            server.write_all(origin_line.as_bytes()).await?;
+            // Forward the remaining headers (and any body bytes already buffered).
+            server.write_all(&head[req.rest..]).await?;
+            tracing::debug!(
+                event = "route",
+                route = "direct",
+                method = %req.method,
+                peer = %peer,
+                target = %target,
+                "forwarding plain HTTP request"
+            );
+        }
     }
-
-    let head_str = std::str::from_utf8(&head).map_err(|_| invalid("non-utf8 request head"))?;
-    let request_line = head_str.lines().next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let addr = normalize_authority(target, 443);
-        let mut server = TcpStream::connect(&addr).await?;
-        client
-            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .await?;
-        tracing::debug!(
-            event = "route",
-            route = "direct",
-            method = "CONNECT",
-            peer = %peer,
-            target = %addr,
-            "tunnel established"
-        );
-        tokio::io::copy_bidirectional(client, &mut server).await?;
-        Ok(())
-    } else if let Some((authority, path)) = split_absolute_uri(target) {
-        let addr = normalize_authority(&authority, 80);
-        let mut server = TcpStream::connect(&addr).await?;
-        // Rewrite the request line from absolute form to origin form.
-        let origin_line = format!(
-            "{} {} HTTP/1.1\r\n",
-            method,
-            if path.is_empty() { "/" } else { &path }
-        );
-        server.write_all(origin_line.as_bytes()).await?;
-        // Forward the remaining headers (and any body bytes already buffered).
-        let first_line_end = head_str.find("\r\n").map(|p| p + 2).unwrap_or(head.len());
-        server.write_all(&head[first_line_end..]).await?;
-        tracing::debug!(
-            event = "route",
-            route = "direct",
-            method = %method,
-            peer = %peer,
-            target = %addr,
-            "forwarding plain HTTP request"
-        );
-        tokio::io::copy_bidirectional(client, &mut server).await?;
-        Ok(())
-    } else {
-        tracing::debug!(
-            event = "bad_request",
-            peer = %peer,
-            request_line = %request_line,
-            "unsupported proxy request"
-        );
-        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-        Ok(())
-    }
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
 }
 
 /// Read bytes until the end of the HTTP request head (`\r\n\r\n`). The returned
@@ -188,22 +308,6 @@ fn invalid(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
 }
 
-/// Ensure an authority has an explicit port, appending `default_port` if not.
-fn normalize_authority(authority: &str, default_port: u16) -> String {
-    if authority.starts_with('[') {
-        // IPv6 literal, e.g. [::1] or [::1]:443 — only add a port if missing.
-        if authority.rsplit(']').next().unwrap_or("").contains(':') {
-            authority.to_string()
-        } else {
-            format!("{authority}:{default_port}")
-        }
-    } else if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:{default_port}")
-    }
-}
-
 /// Split `http://host:port/path?x` into (`host:port`, `/path?x`).
 fn split_absolute_uri(target: &str) -> Option<(String, String)> {
     let rest = target
@@ -220,21 +324,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authority_gets_default_port() {
-        assert_eq!(normalize_authority("example.com", 443), "example.com:443");
-        assert_eq!(
-            normalize_authority("example.com:8080", 443),
-            "example.com:8080"
-        );
-    }
-
-    #[test]
-    fn authority_ipv6() {
-        assert_eq!(normalize_authority("[::1]", 443), "[::1]:443");
-        assert_eq!(normalize_authority("[::1]:8080", 443), "[::1]:8080");
-    }
-
-    #[test]
     fn splits_absolute_uri() {
         assert_eq!(
             split_absolute_uri("http://example.com/a/b?c=1"),
@@ -245,5 +334,140 @@ mod tests {
             Some(("example.com:81".to_string(), "/".to_string()))
         );
         assert_eq!(split_absolute_uri("/just/a/path"), None);
+    }
+
+    use crate::route::tests::MockResolver;
+
+    /// Echo server; returns its address.
+    async fn echo_server() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = c.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Fake upstream proxy: answers CONNECT with a recognisable status line and
+    /// then echoes. Proves the connection went through it.
+    async fn fake_upstream() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let head = read_head(&mut c).await.unwrap();
+                    assert!(head.starts_with(b"CONNECT "));
+                    c.write_all(b"HTTP/1.1 200 via-upstream\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let (mut r, mut w) = c.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Run one CONNECT through `handle` and return the status line we got back
+    /// (after checking the tunnel actually carries bytes).
+    async fn connect_through(
+        cfg: Config,
+        blocked: bool,
+        resolver: MockResolver,
+        target: &str,
+    ) -> String {
+        let cfg = Arc::new(cfg);
+        let state = Arc::new(SharedState::new());
+        state.set_blocked(blocked);
+        let resolver: Arc<dyn Resolver> = Arc::new(resolver);
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (c, peer) = l.accept().await.unwrap();
+            let _ = handle(c, peer, &cfg, &state, resolver.as_ref()).await;
+        });
+
+        let mut c = TcpStream::connect(proxy_addr).await.unwrap();
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let head = read_head(&mut c).await.unwrap();
+        let status = String::from_utf8_lossy(&head)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        c.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        c.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        status
+    }
+
+    const DIRECT: &str = "HTTP/1.1 200 Connection established";
+    const VIA_UPSTREAM: &str = "HTTP/1.1 200 via-upstream";
+
+    #[tokio::test]
+    async fn block_routes_only_matching_destinations_upstream() {
+        let echo = echo_server().await;
+        let up = fake_upstream().await.to_string();
+        let r = || MockResolver::with(&[("site.test", &["127.0.0.1"])]);
+        let target = format!("site.test:{}", echo.port());
+
+        // Destination inside the blocked networks + block active -> upstream.
+        let cfg = Config::for_tests("127.0.0.0/8", &up);
+        assert_eq!(connect_through(cfg, true, r(), &target).await, VIA_UPSTREAM);
+        // Same destination, no block -> direct.
+        let cfg = Config::for_tests("127.0.0.0/8", &up);
+        assert_eq!(connect_through(cfg, false, r(), &target).await, DIRECT);
+        // Destination outside the networks, block active -> direct.
+        let cfg = Config::for_tests("10.0.0.0/8", &up);
+        assert_eq!(connect_through(cfg, true, r(), &target).await, DIRECT);
+        // No networks configured + block -> everything upstream (old behaviour).
+        let cfg = Config::for_tests("", &up);
+        assert_eq!(connect_through(cfg, true, r(), &target).await, VIA_UPSTREAM);
+    }
+
+    #[tokio::test]
+    async fn failed_direct_connect_falls_back_to_upstream() {
+        let up = fake_upstream().await.to_string();
+        // A port nobody listens on: connect is refused.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let r = MockResolver::with(&[("down.test", &["127.0.0.1"])]);
+        let cfg = Config::for_tests("10.0.0.0/8", &up);
+        let status = connect_through(cfg, false, r, &format!("down.test:{closed}")).await;
+        assert_eq!(status, VIA_UPSTREAM);
+    }
+
+    #[tokio::test]
+    async fn dns_failure_falls_back_to_upstream() {
+        let up = fake_upstream().await.to_string();
+        let cfg = Config::for_tests("10.0.0.0/8", &up);
+        let status =
+            connect_through(cfg, false, MockResolver::default(), "nxdomain.test:443").await;
+        assert_eq!(status, VIA_UPSTREAM);
+    }
+
+    #[test]
+    fn parses_connect_and_absolute_requests() {
+        let r = parse_request(b"CONNECT example.com HTTP/1.1\r\n\r\n").unwrap();
+        assert!(matches!(r.kind, Kind::Connect));
+        assert_eq!((r.host.as_str(), r.port), ("example.com", 443));
+        let r = parse_request(b"GET http://[::1]:81/x HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("::1", 81));
+        assert!(matches!(r.kind, Kind::Absolute { ref path } if path == "/x"));
+        assert!(parse_request(b"GET /relative HTTP/1.1\r\n\r\n").is_none());
+        assert!(parse_request(b"\xff\xfe\r\n\r\n").is_none());
     }
 }

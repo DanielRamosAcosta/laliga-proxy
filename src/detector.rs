@@ -204,6 +204,7 @@ async fn run_hayahora(hc: HayahoraConfig, fail_mode: FailMode, state: Arc<Shared
                     reading_blocked = reading,
                     "hayahora poll"
                 );
+                state.mark_poll_ok(data.last_update.as_deref());
                 state.update_poll(PollInfo {
                     last_poll_ok: true,
                     last_blocked_ratio: ratio,
