@@ -3,7 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::breaker::{Breaker, OpenCircuit};
 
 use serde::Serialize;
 
@@ -26,10 +28,16 @@ pub struct SharedState {
     /// ISO 8601 UTC timestamp of the data from the last *successful* poll.
     /// Unlike `PollInfo::last_update` it survives failed polls.
     last_ok_update: Mutex<Option<String>>,
+    breaker: Breaker,
 }
 
 impl SharedState {
     pub fn new() -> Self {
+        Self::with_fallback_ttl(Duration::from_secs(300))
+    }
+
+    /// `ttl`: how long a failed direct IP is remembered (0 disables it).
+    pub fn with_fallback_ttl(ttl: Duration) -> Self {
         Self {
             blocked: AtomicBool::new(false),
             total_conns: AtomicU64::new(0),
@@ -38,6 +46,7 @@ impl SharedState {
             fallback_conns: AtomicU64::new(0),
             poll: Mutex::new(PollInfo::default()),
             last_ok_update: Mutex::new(None),
+            breaker: Breaker::new(ttl),
         }
     }
 
@@ -80,6 +89,10 @@ impl SharedState {
         self.last_ok_update.lock().unwrap().clone()
     }
 
+    pub fn breaker(&self) -> &Breaker {
+        &self.breaker
+    }
+
     pub fn last_blocked_ratio(&self) -> f64 {
         self.poll.lock().unwrap().last_blocked_ratio
     }
@@ -98,6 +111,7 @@ impl SharedState {
             direct_connections: self.direct_conns.load(Ordering::Relaxed),
             upstream_connections: self.upstream_conns.load(Ordering::Relaxed),
             fallback_connections: self.fallback_conns.load(Ordering::Relaxed),
+            open_circuits: self.breaker.snapshot(Instant::now()),
             poll,
         }
     }
@@ -119,6 +133,8 @@ pub struct StatusSnapshot {
     /// Subset of `upstream_connections` that were assigned `direct` but failed
     /// to connect and were retried via the upstream.
     pub fallback_connections: u64,
+    /// IPs currently sent via the upstream because a direct dial failed.
+    pub open_circuits: Vec<OpenCircuit>,
     pub poll: PollInfo,
 }
 
@@ -162,8 +178,6 @@ fn iso8601_utc(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
     #[test]
     fn normalizes_hayahora_timestamps() {
         assert_eq!(

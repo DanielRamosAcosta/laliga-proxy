@@ -168,7 +168,7 @@ pub(crate) async fn route_endpoint(
         Ok(addrs) => addrs,
         Err(e) => return Response::error("502 Bad Gateway", "dns", &e.to_string()),
     };
-    let decision = route::decide(&addrs, cfg.networks(), state.is_blocked());
+    let decision = route::decide_now(&addrs, cfg, state);
 
     let answer = RouteAnswer {
         host,
@@ -359,6 +359,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_circuit_is_reported_as_blocked_upstream() {
+        let cfg = Config::for_tests(NET, "127.0.0.1:1");
+        let s = state(false);
+        s.breaker()
+            .record_failure("172.67.150.2".parse().unwrap(), std::time::Instant::now());
+        let (_, v) = query("host=www.elitetorrent.com", &cfg, &s, &resolver()).await;
+        assert_eq!(v["route"], "upstream");
+        assert_eq!(v["blocked"], true);
+        assert_eq!(v["matched_network"], Value::Null);
+        // Same seven fields as always.
+        assert_eq!(v.as_object().unwrap().len(), 7);
+    }
+
+    #[tokio::test]
     async fn cache_control_follows_poll_interval() {
         let cfg = Config::for_tests(NET, "127.0.0.1:1");
         let (resp, _) = query("host=dontorrent.bargains", &cfg, &state(true), &resolver()).await;
@@ -454,12 +468,19 @@ mod tests {
         ];
         for networks in [NET, "", "104.21.0.0/16,2606:4700::/32"] {
             let cfg = Config::for_tests(networks, "127.0.0.1:1");
-            for blocked in [false, true] {
+            for (blocked, tripped) in [(false, false), (true, false), (false, true), (true, true)] {
                 let s = state(blocked);
+                if tripped {
+                    // A direct dial to elitetorrent's first IP failed recently.
+                    s.breaker()
+                        .record_failure("104.21.40.10".parse().unwrap(), std::time::Instant::now());
+                }
                 for host in hosts {
                     let (_, v) = query(&format!("host={host}&port=443"), &cfg, &s, &r).await;
                     let proxy = plan(host, 443, &cfg, &s, &r).await;
-                    let ctx = format!("host={host} networks={networks:?} blocked={blocked}");
+                    let ctx = format!(
+                        "host={host} networks={networks:?} blocked={blocked} tripped={tripped}"
+                    );
                     match proxy {
                         Plan::Upstream => assert_eq!(v["route"], "upstream", "{ctx}"),
                         Plan::Direct(addrs) => {

@@ -20,6 +20,11 @@
 //! the retry is transparent. This covers blocked ranges outside the configured
 //! networks and blocks that start before the detector notices them.
 //!
+//! **Circuit breaker:** the addresses that failed are remembered for
+//! `LALIGA_PROXY_FALLBACK_TTL` (see [`crate::breaker`]), so the following
+//! connections to them go straight to the upstream instead of paying the
+//! timeout again.
+//!
 //! A connection keeps whatever route it was assigned at accept time for its
 //! whole lifetime; the *arr apps open many short-lived connections, so new
 //! state is picked up almost immediately.
@@ -81,14 +86,12 @@ pub(crate) async fn plan(
     state: &SharedState,
     resolver: &dyn Resolver,
 ) -> Plan {
-    let networks = cfg.networks();
-    let block_active = state.is_blocked();
-    if block_active && networks.is_empty() {
+    if state.is_blocked() && cfg.networks().is_empty() {
         // decide() answers "upstream" for any address here; skip the lookup.
         return Plan::Upstream;
     }
     match route::resolve(resolver, host, cfg.direct_connect_timeout).await {
-        Ok(addrs) => match route::decide(&addrs, networks, block_active).route {
+        Ok(addrs) => match route::decide_now(&addrs, cfg, state).route {
             Route::Upstream => Plan::Upstream,
             Route::Direct => Plan::Direct(
                 addrs
@@ -168,20 +171,10 @@ async fn handle(
 
     let reason = match plan(&req.host, req.port, cfg, state, resolver).await {
         Plan::Upstream => return relay_upstream(&mut client, &head, peer, cfg, state).await,
-        Plan::Direct(addrs) => {
-            match tokio::time::timeout(cfg.direct_connect_timeout, TcpStream::connect(&addrs[..]))
-                .await
-            {
-                Ok(Ok(server)) => {
-                    return serve_direct(client, server, &req, &head, peer, state).await
-                }
-                Ok(Err(e)) => format!("connect: {e}"),
-                Err(_) => format!(
-                    "connect: timed out after {}s",
-                    cfg.direct_connect_timeout.as_secs()
-                ),
-            }
-        }
+        Plan::Direct(addrs) => match dial_direct(&addrs, cfg, state).await {
+            Ok(server) => return serve_direct(client, server, &req, &head, peer, state).await,
+            Err(e) => format!("connect: {e}"),
+        },
         Plan::DnsFailed(e) => format!("dns: {e}"),
     };
 
@@ -194,6 +187,53 @@ async fn handle(
     );
     state.inc_fallback();
     relay_upstream(&mut client, &head, peer, cfg, state).await
+}
+
+/// Dial the addresses in order within `direct_connect_timeout` overall (like
+/// `TcpStream::connect(&addrs[..])` under a timeout), feeding the breaker: a
+/// success closes that IP's circuit; if every attempt fails, the circuits of
+/// all the IPs actually tried are opened. A partial failure followed by a
+/// success opens nothing — e.g. an unreachable IPv6 on a v4-only network.
+async fn dial_direct(
+    addrs: &[SocketAddr],
+    cfg: &Config,
+    state: &SharedState,
+) -> std::io::Result<TcpStream> {
+    let deadline = tokio::time::Instant::now() + cfg.direct_connect_timeout;
+    let mut tried = Vec::new();
+    let mut last_err = None;
+    for addr in addrs {
+        tried.push(addr.ip());
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                if state.breaker().record_success(addr.ip()) {
+                    tracing::info!(event = "circuit_closed", ip = %addr.ip(), "direct dial works again");
+                }
+                return Ok(stream);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out after {}s", cfg.direct_connect_timeout.as_secs()),
+                ));
+                break;
+            }
+        }
+    }
+    let now = std::time::Instant::now();
+    for ip in tried {
+        if state.breaker().record_failure(ip, now) {
+            tracing::info!(
+                event = "circuit_open",
+                ip = %ip,
+                ttl_secs = cfg.fallback_ttl.as_secs(),
+                "direct dial failed, routing this IP via upstream for a while"
+            );
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses")))
 }
 
 /// Relay the client stream to the configured upstream HTTP proxy, replaying
@@ -382,10 +422,17 @@ mod tests {
         resolver: MockResolver,
         target: &str,
     ) -> String {
-        let cfg = Arc::new(cfg);
         let state = Arc::new(SharedState::new());
         state.set_blocked(blocked);
-        let resolver: Arc<dyn Resolver> = Arc::new(resolver);
+        connect_with(Arc::new(cfg), state, Arc::new(resolver), target).await
+    }
+
+    async fn connect_with(
+        cfg: Arc<Config>,
+        state: Arc<SharedState>,
+        resolver: Arc<dyn Resolver>,
+        target: &str,
+    ) -> String {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = l.local_addr().unwrap();
         tokio::spawn(async move {
@@ -448,6 +495,65 @@ mod tests {
         let cfg = Config::for_tests("10.0.0.0/8", &up);
         let status = connect_through(cfg, false, r, &format!("down.test:{closed}")).await;
         assert_eq!(status, VIA_UPSTREAM);
+    }
+
+    #[tokio::test]
+    async fn failed_ip_is_remembered_and_skips_the_direct_dial() {
+        let up = fake_upstream().await.to_string();
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = Arc::new(Config::for_tests("10.0.0.0/8", &up));
+        let state = Arc::new(SharedState::new());
+        let resolver: Arc<dyn Resolver> = Arc::new(MockResolver::with(&[
+            ("down.test", &["127.0.0.1"]),
+            ("other.test", &["127.0.0.1"]),
+        ]));
+        let target = format!("down.test:{closed}");
+
+        // 1st: direct dial fails -> fallback, and the circuit opens.
+        let status = connect_with(cfg.clone(), state.clone(), resolver.clone(), &target).await;
+        assert_eq!(status, VIA_UPSTREAM);
+        assert_eq!(state.snapshot().fallback_connections, 1);
+        assert_eq!(state.snapshot().open_circuits.len(), 1);
+
+        // 2nd: planned upstream straight away, no new fallback.
+        let status = connect_with(cfg.clone(), state.clone(), resolver.clone(), &target).await;
+        assert_eq!(status, VIA_UPSTREAM);
+        let snap = state.snapshot();
+        assert_eq!(
+            (snap.fallback_connections, snap.upstream_connections),
+            (1, 2)
+        );
+
+        // Keyed by IP: another host on the same address is affected too.
+        assert_eq!(
+            plan("other.test", 443, &cfg, &state, resolver.as_ref()).await,
+            Plan::Upstream
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_failure_followed_by_success_opens_nothing() {
+        let echo = echo_server().await;
+        let up = fake_upstream().await.to_string();
+        let cfg = Arc::new(Config::for_tests("10.0.0.0/8", &up));
+        let state = Arc::new(SharedState::new());
+        // Nothing listens on [::1]:<echo port>; 127.0.0.1 works.
+        let resolver: Arc<dyn Resolver> =
+            Arc::new(MockResolver::with(&[("dual.test", &["::1", "127.0.0.1"])]));
+        let status = connect_with(
+            cfg,
+            state.clone(),
+            resolver,
+            &format!("dual.test:{}", echo.port()),
+        )
+        .await;
+        assert_eq!(status, DIRECT);
+        assert!(state.snapshot().open_circuits.is_empty());
     }
 
     #[tokio::test]
