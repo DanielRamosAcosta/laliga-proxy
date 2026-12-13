@@ -3,6 +3,7 @@ mod detector;
 mod filter;
 mod health;
 mod proxy;
+mod route;
 mod state;
 
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, LogFormat};
+use crate::route::{Resolver, SystemResolver};
 use crate::state::SharedState;
 
 #[tokio::main]
@@ -21,6 +23,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = Arc::new(cfg);
     let state = Arc::new(SharedState::new());
+    let resolver: Arc<dyn Resolver> = Arc::new(SystemResolver);
 
     tracing::info!(
         event = "startup",
@@ -29,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
         health = %cfg.health_listen,
         upstream = %cfg.upstream,
         mode = cfg.mode_name(),
+        route_networks = cfg.networks().len(),
         "laliga-proxy starting"
     );
 
@@ -43,14 +47,15 @@ async fn main() -> anyhow::Result<()> {
     {
         let cfg = cfg.clone();
         let state = state.clone();
+        let resolver = resolver.clone();
         tokio::spawn(async move {
-            if let Err(e) = health::run(cfg, state).await {
+            if let Err(e) = health::run(cfg, state, resolver).await {
                 tracing::error!(event = "health_error", error = %e, "health server stopped");
             }
         });
     }
 
-    proxy::run(cfg, state).await
+    proxy::run(cfg, state, resolver).await
 }
 
 fn init_tracing(cfg: &Config) {

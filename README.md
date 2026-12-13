@@ -51,6 +51,25 @@ hysteresis**:
 * switch **back to direct conservatively** (default: 3 consecutive clear
   readings) — being late here is harmless, the VPN path still works.
 
+## How routing works
+
+Each connection is routed **per destination**. The proxy reads the request
+(`CONNECT host:port` or an absolute-form `GET http://…`), resolves the host and
+sends it via the upstream only when **a block is active and at least one of the
+host's addresses falls into `LALIGA_PROXY_HAYAHORA_NETWORKS`**. Everything else
+goes direct, even during a match. With no networks configured, every destination
+counts as affected (block active → everything via the upstream).
+
+"At least one address" is deliberate: a direct dial walks the address list, so if
+any of them sits in a blocked range the connection could land on it.
+
+**Fallback:** when a direct destination fails to resolve, or the TCP connect is
+refused or times out (`LALIGA_PROXY_DIRECT_CONNECT_TIMEOUT`), the connection is
+transparently retried via the upstream — nothing has been sent to the client yet.
+This covers blocked ranges you didn't list and blocks that start before the
+detector notices them. It can't help once the connection is established: a reset
+during the TLS handshake (SNI-based filtering) reaches the client as is.
+
 A connection keeps whichever route it was assigned when it was accepted. Apps
 like the *arr suite open many short-lived connections, so a state change is
 picked up almost immediately.
@@ -93,11 +112,12 @@ Everything is configured through environment variables:
 | `LALIGA_PROXY_DETECTOR` | `hayahora-json` | `hayahora-json`, `static-direct` or `static-blocked`. |
 | `LALIGA_PROXY_HAYAHORA_URL` | `https://hayahora.futbol/estado/data.json` | Signal source for the `hayahora-json` detector. |
 | `LALIGA_PROXY_HAYAHORA_ISPS` | _(empty = all)_ | Comma-separated ISP names to consider (case-insensitive), e.g. `Vodafone`. |
-| `LALIGA_PROXY_HAYAHORA_NETWORKS` | _(empty = all)_ | Comma-separated IPs or CIDRs (IPv4/IPv6) to consider, e.g. `188.114.96.0/23`. |
+| `LALIGA_PROXY_HAYAHORA_NETWORKS` | _(empty = all)_ | Comma-separated IPs or CIDRs (IPv4/IPv6), e.g. `188.114.96.0/23`. Selects the hayahora entries to consider **and** the destinations routed via the upstream during a block. |
 | `LALIGA_PROXY_POLL_INTERVAL` | `30` | Seconds between polls. |
 | `LALIGA_PROXY_BLOCK_THRESHOLD` | `0.5` | Fraction of the filtered IPs blocked (`0.0`–`1.0`) to consider a block active. |
 | `LALIGA_PROXY_BLOCK_CONFIRM` | `1` | Consecutive positive readings required to switch to the VPN. |
 | `LALIGA_PROXY_UNBLOCK_CONFIRM` | `3` | Consecutive clear readings required to switch back to direct. |
+| `LALIGA_PROXY_DIRECT_CONNECT_TIMEOUT` | `5` | Seconds allowed to resolve, and then to connect to, a direct destination before falling back to the upstream. |
 | `LALIGA_PROXY_FAIL_MODE` | `keep` | What to assume if the signal is unreachable: `keep`, `direct` or `blocked`. |
 | `LALIGA_PROXY_LOG_FORMAT` | `json` | `json` (structured, for Loki/ELK) or `pretty` (human readable). |
 | `LALIGA_PROXY_LOG_LEVEL` | `info` | Log filter, e.g. `info` or `laliga_proxy=debug`. Falls back to `RUST_LOG`. |
@@ -116,6 +136,7 @@ The health server (`:9090`) speaks plain HTTP:
   "total_connections": 128,
   "direct_connections": 128,
   "upstream_connections": 0,
+  "fallback_connections": 0,
   "poll": {
     "last_poll_ok": true,
     "last_blocked_ratio": 0.02,
@@ -125,11 +146,59 @@ The health server (`:9090`) speaks plain HTTP:
 }
 ```
 
+`fallback_connections` counts the connections assigned `direct` that failed and
+were retried via the upstream (they are included in `upstream_connections`).
+
+* `GET /v1/route?host=<hostname>[&port=443]` → how the proxy would route a
+  connection to that destination **right now**. Clients that can reach some hosts
+  on their own (e.g. over HTTP/3) use it to decide whether to go direct or
+  through this proxy without failing first.
+
+```sh
+curl -i 'http://<host>:9090/v1/route?host=dontorrent.bargains'
+```
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: max-age=30
+```
+
+```json
+{
+  "host": "dontorrent.bargains",
+  "port": 443,
+  "addresses": ["188.114.96.5", "188.114.97.5", "2a06:98c1:3121::5", "2a06:98c1:3120::5"],
+  "route": "upstream",
+  "blocked": true,
+  "matched_network": "188.114.96.0/23",
+  "updated_at": "2026-12-13T13:25:49Z"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `addresses` | What the proxy's own resolver returns for `host` (the same lookup used when routing). |
+| `route` | `direct` or `upstream`: the decision the proxy makes for a new connection, computed by the same function. A `direct` connection may still fall back to the upstream if it fails to connect. |
+| `blocked` | A block is active **and** at least one address is in a configured network (or no networks are configured). |
+| `matched_network` | The configured network containing one of the addresses, or `null`. Reported even without an active block. |
+| `updated_at` | ISO 8601 UTC timestamp of the hayahora data behind the decision, from the last **successful** poll. If later polls fail, the answer is still served with the current decision and this keeps the old timestamp, so clients can spot stale data. `null` in static modes or before the first poll. |
+
+The port is echoed back but doesn't affect the decision (networks match IPs
+only). `Cache-Control: max-age` equals `LALIGA_PROXY_POLL_INTERVAL` (300 in static
+modes): the answer can't change faster than that.
+
+Errors are JSON `{"error": …, "detail": …}`:
+
+* `400` (`bad_request`): `host` is missing or isn't a bare hostname or IP literal
+  (no schemes, ports, paths or junk such as `1.2.3.400`), or `port` is invalid.
+* `502` (`dns`): the host can't be resolved (or resolution takes longer than 2 s).
+
 ## Logging
 
 Logs are structured JSON by default, one event per line, with a stable `event`
 field for easy querying. Useful events: `startup`, `state_change`, `poll_ok`,
-`poll_error`, `route`, `upstream_connect_error`. Example (pretty-printed):
+`poll_error`, `route`, `fallback`, `upstream_connect_error`. Example (pretty-printed):
 
 ```json
 {"timestamp":"...","level":"INFO","event":"state_change","blocked":true,"route":"upstream","blocked_ratio":0.78,"message":"¡hay futbol! routing via upstream (gluetun)"}

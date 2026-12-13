@@ -159,3 +159,53 @@ fn chains_to_upstream_in_blocked_mode() {
     conn.read_exact(&mut echoed).unwrap();
     assert_eq!(&echoed, b"adios");
 }
+
+fn http_get(addr: &str, path: &str) -> String {
+    let mut conn = connect_retry(addr);
+    conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn route_endpoint_over_http() {
+    let health_port = free_port();
+    let child = Command::new(env!("CARGO_BIN_EXE_laliga-proxy"))
+        .env("LALIGA_PROXY_DETECTOR", "static-blocked")
+        .env("LALIGA_PROXY_LISTEN", format!("127.0.0.1:{}", free_port()))
+        .env(
+            "LALIGA_PROXY_HEALTH_LISTEN",
+            format!("127.0.0.1:{health_port}"),
+        )
+        .env("LALIGA_PROXY_LOG_FORMAT", "pretty")
+        .spawn()
+        .expect("failed to spawn laliga-proxy");
+    let _guard = ChildGuard(child);
+    let addr = format!("127.0.0.1:{health_port}");
+
+    // IP literal: no real DNS involved. static-blocked has no networks, so
+    // every destination is affected.
+    let resp = http_get(&addr, "/v1/route?host=127.0.0.1&port=8443");
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    assert!(
+        resp.contains("\r\nCache-Control: max-age=300\r\n"),
+        "{resp}"
+    );
+    let body = resp.split("\r\n\r\n").nth(1).unwrap();
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["route"], "upstream");
+    assert_eq!(v["blocked"], true);
+    assert_eq!(v["port"], 8443);
+    assert_eq!(v["addresses"], serde_json::json!(["127.0.0.1"]));
+
+    let resp = http_get(&addr, "/v1/route?host=http://evil/");
+    assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp}");
+    assert!(!resp.contains("Cache-Control"), "{resp}");
+
+    // The status endpoint is still there, with the new counter.
+    let resp = http_get(&addr, "/");
+    assert!(resp.contains("\"blocked\":true"), "{resp}");
+    assert!(resp.contains("\"fallback_connections\":0"), "{resp}");
+}

@@ -50,6 +50,12 @@ impl Network {
     }
 }
 
+impl std::fmt::Display for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 fn prefix_matches(net: u128, ip: u128, prefix: u8, bits: u32) -> bool {
     if prefix == 0 {
         return true;
@@ -103,6 +109,19 @@ mod tests {
         assert!(net.contains("188.114.97.255".parse().unwrap()));
         assert!(!net.contains("188.114.98.0".parse().unwrap()));
         assert!(!net.contains("2a06:98c1::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn displays_as_cidr() {
+        assert_eq!(
+            Network::parse("188.114.96.0/23").unwrap().to_string(),
+            "188.114.96.0/23"
+        );
+        assert_eq!(Network::parse("1.2.3.4").unwrap().to_string(), "1.2.3.4/32");
+        assert_eq!(
+            Network::parse("2a06:98c1::/32").unwrap().to_string(),
+            "2a06:98c1::/32"
+        );
     }
 
     #[test]

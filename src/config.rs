@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::filter::Filter;
+use crate::filter::{Filter, Network};
 
 /// Fully resolved configuration for a running instance.
 #[derive(Clone, Debug)]
@@ -23,6 +23,9 @@ pub struct Config {
     pub fail_mode: FailMode,
     /// Log output format.
     pub log_format: LogFormat,
+    /// Max time to resolve + connect a direct destination before falling back
+    /// to the upstream proxy.
+    pub direct_connect_timeout: Duration,
 }
 
 /// Strategy used to decide whether traffic should be routed via the upstream.
@@ -135,6 +138,10 @@ impl Config {
             other => bail!("unknown LALIGA_PROXY_LOG_FORMAT: {other}"),
         };
 
+        let direct_timeout_secs: u64 = var("LALIGA_PROXY_DIRECT_CONNECT_TIMEOUT", "5")
+            .parse()
+            .context("LALIGA_PROXY_DIRECT_CONNECT_TIMEOUT must be an integer (seconds)")?;
+
         Ok(Config {
             listen,
             health_listen,
@@ -142,7 +149,26 @@ impl Config {
             mode,
             fail_mode,
             log_format,
+            direct_connect_timeout: Duration::from_secs(direct_timeout_secs.max(1)),
         })
+    }
+
+    /// Networks a destination must fall into to be routed via the upstream
+    /// during a block. Empty = every destination (static modes included).
+    pub fn networks(&self) -> &[Network] {
+        match &self.mode {
+            Mode::HayahoraJson(hc) => &hc.filter.networks,
+            Mode::StaticDirect | Mode::StaticBlocked => &[],
+        }
+    }
+
+    /// `Cache-Control: max-age` for routing answers: the state can't change
+    /// faster than the detector polls. Static modes never change; 5 minutes.
+    pub fn route_max_age(&self) -> u64 {
+        match &self.mode {
+            Mode::HayahoraJson(hc) => hc.interval.as_secs(),
+            Mode::StaticDirect | Mode::StaticBlocked => 300,
+        }
     }
 
     pub fn mode_name(&self) -> &'static str {
@@ -150,6 +176,29 @@ impl Config {
             Mode::HayahoraJson(_) => "hayahora-json",
             Mode::StaticDirect => "static-direct",
             Mode::StaticBlocked => "static-blocked",
+        }
+    }
+}
+
+#[cfg(test)]
+impl Config {
+    /// A hayahora-mode config with the given routing networks, for tests.
+    pub fn for_tests(networks: &str, upstream: &str) -> Self {
+        Config {
+            listen: "127.0.0.1:0".into(),
+            health_listen: "127.0.0.1:0".into(),
+            upstream: upstream.into(),
+            mode: Mode::HayahoraJson(HayahoraConfig {
+                url: "http://127.0.0.1:1/unused".into(),
+                filter: Filter::parse("Vodafone", networks).unwrap(),
+                threshold: 0.5,
+                interval: Duration::from_secs(30),
+                block_confirm: 1,
+                unblock_confirm: 3,
+            }),
+            fail_mode: FailMode::Keep,
+            log_format: LogFormat::Pretty,
+            direct_connect_timeout: Duration::from_secs(2),
         }
     }
 }
