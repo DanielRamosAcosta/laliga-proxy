@@ -1,7 +1,7 @@
 # Build a fully static musl binary, then ship it on a tiny Alpine base.
 # cargo-chef compiles the dependencies in their own layer, so the CI layer cache
 # only rebuilds the crate itself when just the source code changes.
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100-alpine AS chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-alpine AS chef
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 
